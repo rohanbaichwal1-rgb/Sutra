@@ -11,6 +11,7 @@ enum class Group : uint8_t { NORMAL, LMS, PDR, P1, SESSION, SHORT, PERSONAL, SYS
 constexpr size_t LINE_CAPACITY = 512;
 struct Snapshot {
     float hr, ibi, rmssd, session, shortReference, personal;
+    char hrSource[16] = {}, ibiSource[16] = {};
     uint32_t uptimeSeconds, maxLoopGapUs;
     uint8_t finger, motion, converged, stable, fresh, savedSessions, episode;
     pdr::Result respiration;
@@ -24,7 +25,14 @@ struct Snapshot {
     float highRawIbiMs = NAN, highCorrectedIbiMs = NAN;
     float highTrackedIbiMs = NAN, highBeatAgeMs = NAN;
     float highCancellationRatio = NAN;
+    float highConfidence = NAN;
+    char highReason[20] = {}, highLastRejection[20] = {};
     bool highMotionValid = false;
+    // [RHYTHM] high-motion light level (% of pre-motion), pulse state, tracker HR and
+    // its peak-strength diagnostic. Display only. pulseState stays empty when the
+    // tracker is compiled out, and then these fields are not printed.
+    float lightPct = NAN, rhythmHr = NAN, rhythmPeak = NAN;
+    char  pulseState[12] = {};
     bool imuOK = false, p1Triggered = false;
     uint32_t p1TriggerCount = 0; // Events since boot, not motor starts.
     bool hapticFault = false;

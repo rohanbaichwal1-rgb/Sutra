@@ -68,6 +68,7 @@ personal::History personalBaseline;
 NvsBaselineStore baselineStore;
 
 void resetElgendiState();
+void lmsRestartRhythmAfterHighMotion();
 enum MotionState
 {
     MOTION_LOW,
@@ -81,6 +82,312 @@ MotionState motionState = MOTION_LOW;
 MotionState motionCandidateState = MOTION_LOW;
 uint32_t motionCandidateSinceMs = 0;
 uint32_t motionStateEnteredMs = 0;
+
+// HIGH -> LOW/MODERATE hand-back of the displayed HR/IBI.
+constexpr uint32_t HIGH_EXIT_MIN_HOLD_MS = 3000;   // brief dips stay on high-motion output
+#if !defined(RHYTHM_TRACKER_ENABLED) || RHYTHM_TRACKER_ENABLED
+constexpr uint32_t HIGH_EXIT_MAX_HOLD_MS = 20000;  // keep the rhythm tracker until LMS re-locks (10 s left an HR:-- gap)
+#else
+constexpr uint32_t HIGH_EXIT_MAX_HOLD_MS = 10000;  // give LMS at most this long to re-lock
+#endif
+constexpr uint32_t HIGH_HANDOVER_FADE_MS = 6000;   // cross-fade high-motion -> LMS
+uint32_t highMotionExitMs = 0;
+// [POST-HIGH] faster display-HR smoothing for a while after HIGH motion ends (see detectBeatOnCleanedSignal)
+#ifndef LMS_POST_HIGH_FAST_SMOOTHING
+#define LMS_POST_HIGH_FAST_SMOOTHING 1
+#endif
+#define LMS_POST_HIGH_FAST_MS 60000UL
+bool highOutputLatched = false;
+uint32_t highHandoverStartMs = 0;
+float lastHighPublishedHr = NAN;
+// [HM-FLOOR] Decaying pre-motion floor for the displayed HIGH HR (display only).
+#ifndef HM_FLOOR_ENABLED
+#define HM_FLOOR_ENABLED 0      // floor no longer shown; replaced by rhythm tracker / NO_PULSE
+#endif
+#define HM_FLOOR_WINDOW          10      // seconds of pre-HIGH LMS HR
+#define HM_FLOOR_MIN_SAMPLES      5
+#define HM_FLOOR_DECAY_DELAY_S    60.0f
+#define HM_FLOOR_DECAY_BPM_PER_MIN 2.0f
+float    hmFloorBuf[HM_FLOOR_WINDOW];
+uint8_t  hmFloorCount = 0, hmFloorHead = 0;
+float    hmFloorFrozenHr = NAN;
+uint32_t hmFloorSpellStartMs = 0;
+bool     hmFloorWasHigh = false;
+
+// ===================== [RHYTHM] high-motion rhythm tracker + light-level check =====================
+#ifndef RHYTHM_TRACKER_ENABLED
+#define RHYTHM_TRACKER_ENABLED 1
+#endif
+#if RHYTHM_TRACKER_ENABLED
+#define RT_WIN_SAMPLES        800      // 8 s at ~100 Hz
+#define RT_DECIM              4        // spectra use every 4th band-passed sample (25 Hz; band ends at 4 Hz)
+#define RT_BUF_LEN            (RT_WIN_SAMPLES / RT_DECIM)   // 200 samples = 8 s
+#define RT_GRID_MIN_BPM       40.0f    // spectrum grid 40..200 bpm in 2-bpm steps
+#define RT_GRID_STEP_BPM      2.0f
+#define RT_GRID_N             81
+#define RT_SEARCH_BPM         16.0f    // look for the pulse peak within +/-16 bpm of the current value
+#define RT_PRIOR_SIGMA_BPM    10.0f    // prefer peaks near the current value (continuity weight)
+#define RT_MAX_STEP_BPM       5.0f     // max change per 1-s update
+#define RT_FLOOR_BELOW_SEED_BPM 5.0f   // in high motion never below (pre-motion HR - this), when that HR was measured at rest
+                                       // (9 spells, 2 people: HR in high motion stayed >= resting HR - 5, one brief dip to -10)
+#define RT_FLOOR_LOOSE_BPM    20.0f    // margin when the pre-motion HR was not measured at rest (less trustworthy)
+#define RT_MIN_BPM            40.0f
+#define RT_MAX_BPM            200.0f
+#define RT_SEED_WINDOW        10       // report cycles of pre-high LMS HR
+#define RT_SEED_MIN_SAMPLES   5
+#define RT_SEED_MAX_AGE_MS    60000UL
+#define LIGHT_REF_SECONDS     20
+#define LIGHT_NO_PULSE_RATIO  0.75f    // enter NO_PULSE below 75% of pre-motion light level
+#define LIGHT_PULSE_OK_RATIO  0.85f    // leave NO_PULSE only at >= 85% (hysteresis)
+#define RT_MASK_NEIGHBOURS    1        // also suppress +/-1 grid point (2 bpm) around each motion frequency
+#define RT_CONTACT_JUMP_RATIO 0.05f    // light level moving >5 points in 1 s = the band moved on the skin
+#define RT_CONTACT_HOLD_MS    8000UL   // hold the tracker until that jump has left the 8-s window
+#define RT_REACQ_ALPHA        0.2f     // ~5-s average of the motion-weighted spectrum
+#define RT_REACQ_SECONDS      5        // a different peak must win this many updates in a row...
+#define RT_REACQ_RATIO        2.0f     // ...be 2x stronger than anything within 4 bpm of the tracker...
+#define RT_REACQ_DIST_BPM     12.0f    // ...and be more than 12 bpm away; then the tracker jumps to it
+#define RT_REACQ_MIN_PEAK     3.0f     // ...and the PPG must show real pulse power there now (>= 3x median power)
+#define RT_CONTACT_REARM_MS   20000UL  // a new contact hold may start only this long after the previous one
+
+// Band-pass 0.5-4 Hz, 4th-order Butterworth = 2 biquads, designed for 100 Hz. {b0,b1,b2,a0,a1,a2}
+static const float RT_SOS[2][6] = {
+    {0.010432413f, 0.020864827f, 0.010432413f, 1.0f, -1.717844587f, 0.763488563f},
+    {1.0f,         -2.0f,        1.0f,         1.0f, -1.958530943f, 0.959707933f}};
+// Channel 0 = green PPG, 1..3 = accelerometer x/y/z (latest IMU sample at each PPG sample).
+// The accelerometer spectrum tells the tracker where the arm-swing / step rhythm is, so those
+// frequencies are suppressed in the PPG spectrum instead of being mistaken for the pulse.
+#define RT_CHANNELS 4
+float    rtZ[RT_CHANNELS][2][2];            // transposed direct-form-II state
+bool     rtHaveOffset = false;
+float    rtOffset[RT_CHANNELS];
+float    rtBuf[RT_CHANNELS][RT_BUF_LEN];    // decimated band-passed signals
+uint16_t rtHead = 0, rtCount = 0;
+uint8_t  rtDecimPhase = 0;
+float    rtHann[RT_BUF_LEN];                // filled once in setup()
+float    rtSeg[RT_BUF_LEN];                 // scratch
+float    rtCoeff[RT_GRID_N];                // Goertzel coefficients for this update
+float    rtPpgPow[RT_GRID_N];               // PPG power per grid bpm
+float    rtAccPow[RT_GRID_N];               // accelerometer power (x+y+z) per grid bpm
+float    rtWork[RT_GRID_N];                 // motion-weighted PPG spectrum / scratch
+float    rtTrackHr = NAN;                   // current tracker value (bpm)
+float    rtSeedHr = NAN;                    // pre-motion HR this spell started from
+float    rtFloorBpm = RT_MIN_BPM;           // lowest value allowed this spell (set at spell start)
+float    rtPeakRatio = NAN;                 // diagnostic only
+bool     rtWasHigh = false;
+// re-acquisition: long average of the motion-weighted spectrum (each update normalised to 1)
+float    rtLongAvg[RT_GRID_N];
+bool     rtLongInit = false;
+uint8_t  rtReacqCount = 0;
+float    rtReacqPrevBpm = NAN;
+// contact-change guard
+float    rtPrevLightRatio = NAN;
+uint32_t rtHoldUntilMs = 0;
+uint32_t rtHoldStartMs = 0;
+bool     rtHoldUsed = false;                // a contact hold has started in this spell
+float    rtPpgMedian = 0.0f;                // median PPG power of the current update
+// seed = median of last LMS HR values before high motion
+float    rtSeedBuf[RT_SEED_WINDOW];
+bool     rtSeedAtRest[RT_SEED_WINDOW];      // value was measured in LOW motion
+uint8_t  rtSeedHead = 0, rtSeedCount = 0;
+float    rtLastValidLmsHr = NAN;
+uint32_t rtLastValidLmsMs = 0;
+// light level
+double   lightSum = 0.0;
+uint32_t lightN = 0;
+float    lightMeans[LIGHT_REF_SECONDS + 2];
+uint8_t  lightHead = 0, lightCount = 0;
+float    lightNow = NAN, lightRef = NAN, lightRatio = NAN;
+bool     noPulseLatched = false;
+
+static float medianOf(float *v, uint8_t n)  // sorts v in place (n is small)
+{
+    for (uint8_t i = 1; i < n; ++i) {
+        float x = v[i]; int8_t k = (int8_t)i - 1;
+        while (k >= 0 && v[k] > x) { v[k + 1] = v[k]; --k; }
+        v[k + 1] = x;
+    }
+    return (n & 1) ? v[n / 2] : 0.5f * (v[n / 2 - 1] + v[n / 2]);
+}
+
+void rhythmReset()
+{
+    rtHaveOffset = false;
+    for (int c = 0; c < RT_CHANNELS; ++c)
+        rtZ[c][0][0] = rtZ[c][0][1] = rtZ[c][1][0] = rtZ[c][1][1] = 0.0f;
+    rtHead = rtCount = 0;
+    rtDecimPhase = 0;
+}
+
+// Start of a high-motion spell: forget the previous spell's long average and guards.
+void rhythmNewSpell()
+{
+    rtLongInit = false;
+    rtReacqCount = 0;
+    rtReacqPrevBpm = NAN;
+    rtPrevLightRatio = NAN;
+    rtHoldUntilMs = 0;
+    rtHoldStartMs = 0;
+    rtHoldUsed = false;
+}
+
+void rhythmPushSample(float green, float ax, float ay, float az)
+{
+    const float in[RT_CHANNELS] = {green, ax, ay, az};
+    if (!rtHaveOffset) {
+        for (int c = 0; c < RT_CHANNELS; ++c) rtOffset[c] = in[c];
+        rtHaveOffset = true;
+    }
+    float out[RT_CHANNELS];
+    for (int c = 0; c < RT_CHANNELS; ++c) {
+        float x = in[c] - rtOffset[c];
+        for (int s = 0; s < 2; ++s) {
+            const float *k = RT_SOS[s];
+            const float y = k[0] * x + rtZ[c][s][0];
+            rtZ[c][s][0] = k[1] * x - k[4] * y + rtZ[c][s][1];
+            rtZ[c][s][1] = k[2] * x - k[5] * y;
+            x = y;
+        }
+        out[c] = x;
+    }
+    lightSum += green; ++lightN;
+    if (++rtDecimPhase < RT_DECIM) return;
+    rtDecimPhase = 0;
+    for (int c = 0; c < RT_CHANNELS; ++c) rtBuf[c][rtHead] = out[c];
+    rtHead = (rtHead + 1) % RT_BUF_LEN;
+    if (rtCount < RT_BUF_LEN) ++rtCount;
+}
+
+// Goertzel power of one channel's 8-s window at every grid bpm (adds into pow when accumulate).
+static void rhythmSpectrum(const float *buf, float *pow, bool accumulate)
+{
+    float mean = 0.0f;
+    for (int n = 0; n < RT_BUF_LEN; ++n) { rtSeg[n] = buf[(rtHead + n) % RT_BUF_LEN]; mean += rtSeg[n]; }
+    mean /= RT_BUF_LEN;
+    for (int n = 0; n < RT_BUF_LEN; ++n) rtSeg[n] = (rtSeg[n] - mean) * rtHann[n];
+    for (int i = 0; i < RT_GRID_N; ++i) {
+        const float coeff = rtCoeff[i];
+        float s1 = 0.0f, s2 = 0.0f;
+        for (int n = 0; n < RT_BUF_LEN; ++n) {
+            const float s0 = rtSeg[n] + coeff * s1 - s2;
+            s2 = s1; s1 = s0;
+        }
+        const float p = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+        pow[i] = accumulate ? pow[i] + p : p;
+    }
+}
+
+// rtWork = PPG spectrum (0..1) with motion frequencies suppressed: x (1 - sqrt(acc/accMax))^2.
+// The accelerometer power used at each point is the largest within +/-RT_MASK_NEIGHBOURS grid
+// points, so the edges of a motion line are suppressed too, not only its centre.
+// No accelerometer power -> no suppression. Returns false if the PPG spectrum is empty.
+// (Kept as its own function: inlined, it trips an Xtensa GCC register-allocation bug.)
+static bool __attribute__((noinline)) rhythmMotionWeighted()
+{
+    float ppgMax = 0.0f, accMax = 0.0f;
+    for (int i = 0; i < RT_GRID_N; ++i) {
+        if (rtPpgPow[i] > ppgMax) ppgMax = rtPpgPow[i];
+        if (rtAccPow[i] > accMax) accMax = rtAccPow[i];
+    }
+    if (!(ppgMax > 0.0f)) return false;
+    const float invPpg = 1.0f / ppgMax;
+    const float invAcc = accMax > 0.0f ? 1.0f / accMax : 0.0f;
+    for (int i = 0; i < RT_GRID_N; ++i) {
+        float acc = rtAccPow[i];
+        for (int j = i - RT_MASK_NEIGHBOURS; j <= i + RT_MASK_NEIGHBOURS; ++j)
+            if (j >= 0 && j < RT_GRID_N && rtAccPow[j] > acc) acc = rtAccPow[j];
+        float keep = 1.0f - sqrtf(acc * invAcc);
+        if (keep < 0.0f) keep = 0.0f;
+        rtWork[i] = rtPpgPow[i] * invPpg * keep * keep;
+    }
+    return true;
+}
+
+// Re-acquisition. A ~5-s average of the motion-weighted spectrum shows which rhythm is consistently
+// present. If a different peak (>12 bpm away, at or above the pre-motion floor) is 2x stronger than
+// anything within 4 bpm of the tracker for 5 updates in a row, the tracker has lost the pulse:
+// jump to that peak. Returns true if it jumped (the local search is skipped this update).
+static bool __attribute__((noinline)) rhythmReacquire()
+{
+    float wMax = 0.0f;
+    for (int i = 0; i < RT_GRID_N; ++i) if (rtWork[i] > wMax) wMax = rtWork[i];
+    const float inv = wMax > 0.0f ? 1.0f / wMax : 0.0f;
+    for (int i = 0; i < RT_GRID_N; ++i) {
+        const float v = rtWork[i] * inv;
+        rtLongAvg[i] = rtLongInit ? rtLongAvg[i] + RT_REACQ_ALPHA * (v - rtLongAvg[i]) : v;
+    }
+    rtLongInit = true;
+
+    const float floorBpm = rtFloorBpm;
+    int g = -1; float gVal = 0.0f, nearVal = 0.0f;
+    for (int i = 1; i < RT_GRID_N - 1; ++i) {
+        const float bpm = RT_GRID_MIN_BPM + i * RT_GRID_STEP_BPM;
+        if (bpm < floorBpm) continue;
+        const bool isPeak = rtLongAvg[i] >= rtLongAvg[i - 1] && rtLongAvg[i] > rtLongAvg[i + 1];
+        if (isPeak && rtLongAvg[i] > gVal) { gVal = rtLongAvg[i]; g = i; }   // a real peak, not the floor edge
+        if (fabsf(bpm - rtTrackHr) <= 4.0f && rtLongAvg[i] > nearVal) nearVal = rtLongAvg[i];
+    }
+    if (g < 0 || rtPpgPow[g] < RT_REACQ_MIN_PEAK * rtPpgMedian) { rtReacqCount = 0; return false; }
+    const float gBpm = RT_GRID_MIN_BPM + g * RT_GRID_STEP_BPM;
+    const bool wins = fabsf(gBpm - rtTrackHr) > RT_REACQ_DIST_BPM && gVal > RT_REACQ_RATIO * nearVal;
+    if (!wins) rtReacqCount = 0;
+    else if (isfinite(rtReacqPrevBpm) && fabsf(gBpm - rtReacqPrevBpm) <= 6.0f) ++rtReacqCount;
+    else rtReacqCount = 1;
+    rtReacqPrevBpm = gBpm;
+    if (rtReacqCount < RT_REACQ_SECONDS) return false;
+    rtReacqCount = 0;
+    rtTrackHr = gBpm;
+    return true;
+}
+
+// One update per second. Returns false if the tracker cannot run (no full window or no seed).
+//  1. PPG and accelerometer spectra over 40-200 bpm.
+//  2. Suppress PPG power where the accelerometer has power (motion rhythm), weight (1-sqrt(acc/accMax))^2.
+//  3. If a different rhythm has clearly dominated for 5 s, jump to it (rhythmReacquire).
+//  4. Otherwise, among the peaks of that spectrum within +/-16 bpm (and not below the spell floor rtFloorBpm),
+//     take the strongest after a continuity weight; refine it between grid points; move at most 5 bpm.
+//     No peak -> hold the current value.
+bool rhythmUpdate(float fs)
+{
+    if (rtCount < RT_BUF_LEN || !isfinite(rtTrackHr)) return false;
+    const float fsDecim = fs / RT_DECIM;
+    for (int i = 0; i < RT_GRID_N; ++i)
+        rtCoeff[i] = 2.0f * cosf(2.0f * PI * ((RT_GRID_MIN_BPM + i * RT_GRID_STEP_BPM) / 60.0f) / fsDecim);
+    rhythmSpectrum(rtBuf[0], rtPpgPow, false);
+    for (int c = 1; c < RT_CHANNELS; ++c) rhythmSpectrum(rtBuf[c], rtAccPow, c > 1);
+    for (int i = 0; i < RT_GRID_N; ++i) rtWork[i] = rtPpgPow[i];   // rtWork is free until the next step
+    rtPpgMedian = medianOf(rtWork, RT_GRID_N);
+
+    if (rhythmMotionWeighted() && !rhythmReacquire()) {
+        float lo = rtTrackHr - RT_SEARCH_BPM;
+        if (rtFloorBpm > lo) lo = rtFloorBpm;
+        const float hi = rtTrackHr + RT_SEARCH_BPM;
+        int best = -1; float bestScore = 0.0f;
+        for (int i = 1; i < RT_GRID_N - 1; ++i) {
+            const float bpm = RT_GRID_MIN_BPM + i * RT_GRID_STEP_BPM;
+            if (bpm < lo || bpm > hi) continue;
+            const float w = rtWork[i];
+            if (!(w >= rtWork[i - 1] && w > rtWork[i + 1])) continue;      // local peak only
+            const float d = (bpm - rtTrackHr) / RT_PRIOR_SIGMA_BPM;
+            const float score = w * expf(-0.5f * d * d);
+            if (score > bestScore) { bestScore = score; best = i; }
+        }
+        if (best >= 0) {
+            float f = RT_GRID_MIN_BPM + best * RT_GRID_STEP_BPM;
+            const float a = rtWork[best - 1], b = rtWork[best], c = rtWork[best + 1];
+            const float den = a - 2.0f * b + c;
+            if (den < 0.0f) f += RT_GRID_STEP_BPM * constrain(0.5f * (a - c) / den, -0.5f, 0.5f);
+            rtTrackHr += constrain(f - rtTrackHr, -RT_MAX_STEP_BPM, RT_MAX_STEP_BPM);
+            rtTrackHr = constrain(rtTrackHr, RT_MIN_BPM, RT_MAX_BPM);
+        }
+    }
+    // Diagnostic only (NOT used for any decision): PPG power at the tracker value / median PPG power.
+    int k = (int)lroundf((rtTrackHr - RT_GRID_MIN_BPM) / RT_GRID_STEP_BPM);
+    k = constrain(k, 0, RT_GRID_N - 1);
+    const float atTrack = rtPpgPow[k];
+    rtPeakRatio = rtPpgMedian > 0.0f ? atTrack / rtPpgMedian : NAN;
+    return true;
+}
+#endif
 
 rmssd::Motion getReferenceMotion()
 {
@@ -207,6 +514,47 @@ const float DC_REMOVER_ALPHA = 0.95f;
 // while the fast-motion gate below prevents adaptation on resting IMU noise.
 const float LMS_MU = 0.003f;
 const float LMS_DENOM_EPS = 1.0f;
+
+// [RAW-LOG] Raw sensor stream on USB serial for offline replay/tuning. Logging only.
+#ifndef RAW_SERIAL_LOG_ENABLED
+#define RAW_SERIAL_LOG_ENABLED 1
+#endif
+#ifndef RAW_LOG_IR_LED_AMPLITUDE
+#define RAW_LOG_IR_LED_AMPLITUDE 0      // 0 = IR LED off (current behaviour). Experiment only.
+#endif
+#define RAW_LOG_TX_BUFFER_BYTES   8192
+#define RAW_LOG_STATUS_PERIOD_MS  5000UL
+#define RAW_LOG_CONFIG_PERIOD_MS  60000UL
+#if RAW_SERIAL_LOG_ENABLED
+uint32_t rawPpgSeq = 0, rawImuSeq = 0, rawDropCount = 0;
+int  rawCfgSampleRate = 0, rawCfgPulseWidth = 0, rawCfgAdcRange = 0;
+byte rawCfgPower = 0, rawCfgSampleAverage = 0, rawCfgLedMode = 0;
+static inline void rawLogWrite(const char *buf, int len)
+{
+    if (len <= 0) return;
+    if (Serial.availableForWrite() >= len)
+        Serial.write(reinterpret_cast<const uint8_t *>(buf), len);
+    else
+        ++rawDropCount;
+}
+void printRawConfig()   // self-describing header; repeated every 60 s
+{
+    char raw[256];
+    int len = snprintf(raw, sizeof(raw),
+        "#RAWCFG,fw=hmfloor-rawlog,ppgSampleRate=%d,sampleAverage=%u,ledMode=%u,pulseWidth=%d,"
+        "adcRange=%d,greenAmp=0x%02X,redAmp=0,irAmp=%d,imuHz=100,accelUnit=g,gyroUnit=dps,"
+        "hmTaps=%u,hmAxes=%u,hmLearningRate=%.4f,lmsMu=%.4f\n",
+        rawCfgSampleRate, rawCfgSampleAverage, rawCfgLedMode, rawCfgPulseWidth, rawCfgAdcRange,
+        rawCfgPower, RAW_LOG_IR_LED_AMPLITUDE,
+        highmotion::Processor::TAPS, highmotion::Processor::AXES,
+        highmotion::Config{}.learningRate, LMS_MU);
+    if (len < (int)sizeof(raw)) rawLogWrite(raw, len);
+    static const char hdrP[] = "#RAWHDR,P,seq,batchUs,idx,n,ms,green,red,ir,finger,settled\n";
+    static const char hdrI[] = "#RAWHDR,I,seq,us,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,accOK,gyrOK,motion,lmsRef\n";
+    rawLogWrite(hdrP, sizeof(hdrP) - 1);
+    rawLogWrite(hdrI, sizeof(hdrI) - 1);
+}
+#endif
 
 // The previous +/-100 range was far larger than required by the measured
 // motion reference and allowed a bad transient to corrupt the PPG for a long
@@ -400,6 +748,24 @@ void rememberLmsIbi(uint32_t ibi)
         lmsIbiHistoryCount++;
 }
 
+// Leaving HIGH motion: the LMS rhythm built during HIGH is not trustworthy
+// (wide acceptance, fast smoothing). Discard it and re-acquire from clean
+// beats through the normal initial-acquisition path (4 intervals), which sets
+// lmsHR_smoothed directly from the new median. Prevents the 0.375 bpm/beat
+// crawl from a motion-corrupted value and a median locked to a wrong rhythm.
+// RMSSD/PDR state is not touched here; only the HR/IBI rhythm is restarted.
+void lmsRestartRhythmAfterHighMotion()
+{
+    lmsIbiHistoryCount = 0;
+    lmsIbiHistoryHead = 0;
+    lmsBeatCount = 0;
+    lmsHR_smoothed = 0.0f;
+    lastCleanedBeatMs = 0;
+    latestCleanedIBI = 0;
+    newCleanedIBIAvailable = false;
+    lmsRecovery.clearCandidates();
+}
+
 // Reject only patterns that are strongly characteristic of a
 // dicrotic/notch double beat or a missed beat. A large genuine HR
 // change is still allowed once the history is short or the candidate
@@ -544,8 +910,34 @@ void updateElgendiWindows()
 // RESET ELGENDI
 // ============================================================
 
+#ifndef LMS_DETECT_LOWPASS_ENABLED
+#define LMS_DETECT_LOWPASS_ENABLED 1
+#endif
+#if LMS_DETECT_LOWPASS_ENABLED
+// 2nd-order Butterworth low-pass, 8 Hz at 100 Hz sampling (transposed DF-II)
+static const float LP8_B0 = 0.046131802f, LP8_B1 = 0.092263604f, LP8_B2 = 0.046131802f;
+static const float LP8_A1 = -1.307285029f, LP8_A2 = 0.491812237f;
+float lp8Z1 = 0.0f, lp8Z2 = 0.0f;
+bool  lp8Init = false;
+float lowPassForDetection(float x)
+{
+    if (!lp8Init) {                       // start in steady state for this input (no start-up spike)
+        lp8Z1 = x * (1.0f - LP8_B0);
+        lp8Z2 = x * (LP8_B2 - LP8_A2);
+        lp8Init = true;
+    }
+    const float y = LP8_B0 * x + lp8Z1;
+    lp8Z1 = LP8_B1 * x - LP8_A1 * y + lp8Z2;
+    lp8Z2 = LP8_B2 * x - LP8_A2 * y;
+    return y;
+}
+#endif
+
 void resetElgendiState()
 {
+#if LMS_DETECT_LOWPASS_ENABLED
+    lp8Init = false;
+#endif
     for (int i = 0; i < MAX_ELGENDI_W1; i++)
         w1Buf[i] = 0.0f;
 
@@ -748,10 +1140,15 @@ pdrPulseAmplitude.observe(pdrSample, now, aboveThreshold);
             if (lmsRecovery.observe(peakMs))
             {
                 // Replace a stale rhythm only after four consistent observed
-                // candidate intervals. Keep the existing displayed-HR smoothing.
+                // candidate intervals.
                 lmsIbiHistoryCount = lmsIbiHistoryHead = 0;
                 for (unsigned i = 0; i < beats::Recovery::REQUIRED; ++i)
                     rememberLmsIbi(lmsRecovery.interval(i));
+                // Re-align displayed HR to the reacquired rhythm (as initial
+                // acquisition does). Keeping the old smoothed value let a
+                // motion-corrupted HR (e.g. 136 bpm) crawl down at <=0.4 bpm
+                // per beat while the IBI already showed ~70 bpm.
+                lmsHR_smoothed = 60000.0f / medianRecentLmsIbi();
                 lmsRecovery.clearCandidates();
                 lastCleanedBeatMs = peakMs;
                 latestCleanedIBI = 0;
@@ -869,6 +1266,18 @@ pdrService::beat(peakMs, pdrAmp, latestCleanedIBI);
                             float alpha =
                                 (motionState == MOTION_HIGH) ? 0.28f : (motionState == MOTION_MODERATE) ? 0.20f
                                                                                                         : 0.15f;
+#if LMS_POST_HIGH_FAST_SMOOTHING
+                            // [POST-HIGH] HR falls quickly after exercise; the resting
+                            // smoothing (max 0.375 bpm/beat) lags it by ~10 bpm for a
+                            // minute. Use the HIGH-motion constants for a while after
+                            // HIGH ends. Display HR only; IBIs/RMSSD are not affected.
+                            if (motionState != MOTION_HIGH && highMotionExitMs != 0 &&
+                                peakMs - highMotionExitMs < LMS_POST_HIGH_FAST_MS)
+                            {
+                                maxStep = 5.0f;
+                                alpha = 0.28f;
+                            }
+#endif
 
                             float delta = targetHR - lmsHR_smoothed;
                             delta = constrain(delta, -maxStep, maxStep);
@@ -933,6 +1342,30 @@ pdrService::beat(peakMs, pdrAmp, latestCleanedIBI);
 bool isLmsHRValid()
 {
     return fingerPresent && lmsBeatCount >= LMS_ACQUISITION_IBIS && lmsIbiHistoryCount >= LMS_ACQUISITION_IBIS && lmsRecovery.fresh(millis()) && lmsHR_smoothed >= HR_MIN_PLAUSIBLE_BPM && lmsHR_smoothed <= HR_MAX_PLAUSIBLE_BPM;
+}
+
+// The display uses the high-motion processor while motion is HIGH, and keeps
+// using it after HIGH ends until LMS has re-locked (at least
+// HIGH_EXIT_MIN_HOLD_MS, at most HIGH_EXIT_MAX_HOLD_MS). Brief MODERATE dips
+// inside a HIGH episode therefore never show the LMS value.
+bool highMotionOutputActive(uint32_t nowMs)
+{
+    if (motionState == MOTION_HIGH)
+    {
+        highOutputLatched = true;
+        return true;
+    }
+    if (!highOutputLatched)
+        return false;
+    const uint32_t since = nowMs - highMotionExitMs;
+    if (since >= HIGH_EXIT_MAX_HOLD_MS ||
+        (since >= HIGH_EXIT_MIN_HOLD_MS && isLmsHRValid()))
+    {
+        highOutputLatched = false;
+        highHandoverStartMs = nowMs;
+        return false;
+    }
+    return true;
 }
 
 // ============================================================
@@ -1297,6 +1730,11 @@ void updateMotionState(uint32_t nowMs)
 
         if ((nowMs - motionCandidateSinceMs) >= requiredHoldMs)
         {
+            if (motionState == MOTION_HIGH && motionCandidateState != MOTION_HIGH)
+            {
+                lmsRestartRhythmAfterHighMotion();
+                highMotionExitMs = nowMs;
+            }
             motionState = motionCandidateState;
             motionStateEnteredMs = nowMs;
 
@@ -2136,7 +2574,14 @@ void processSample(uint32_t green, uint32_t nowMs);
 
 void setup()
 {
+#if RAW_SERIAL_LOG_ENABLED
+    Serial.setTxBufferSize(RAW_LOG_TX_BUFFER_BYTES);   // [RAW-LOG] must be called before begin()
+#endif
     Serial.begin(115200);
+#if RHYTHM_TRACKER_ENABLED
+    for (int n = 0; n < RT_BUF_LEN; ++n)
+        rtHann[n] = 0.5f - 0.5f * cosf(2.0f * PI * n / (RT_BUF_LEN - 1));
+#endif
 
     uint32_t serialWaitStart = millis();
 
@@ -2220,6 +2665,15 @@ void setup()
 
     particleSensor.setPulseAmplitudeRed(0);
     particleSensor.setPulseAmplitudeIR(0);
+#if RAW_SERIAL_LOG_ENABLED
+    // [RAW-LOG] store the sensor config and print the self-describing header
+#if RAW_LOG_IR_LED_AMPLITUDE > 0
+    particleSensor.setPulseAmplitudeIR(RAW_LOG_IR_LED_AMPLITUDE);   // experiment only; default 0 = unchanged
+#endif
+    rawCfgPower = powerLevel; rawCfgSampleAverage = sampleAverage; rawCfgLedMode = ledMode;
+    rawCfgSampleRate = sampleRate; rawCfgPulseWidth = pulseWidth; rawCfgAdcRange = adcRange;
+    printRawConfig();
+#endif
 
     // ========================================================
     // BMI270
@@ -2353,27 +2807,57 @@ void loop()
 
     particleSensor.check();
 
+    // [RAW-LOG] refactor (a): batch timestamp/count read once, same values as before
+    const uint32_t ppgBatchUs = micros();
+    const unsigned ppgBatchCount = particleSensor.available();
+#if RAW_SERIAL_LOG_ENABLED
+    unsigned ppgBatchIndex = 0;
+#endif
+#if !HIGH_MOTION_PROCESSOR_ENABLED && !RAW_SERIAL_LOG_ENABLED
+    (void)ppgBatchUs; (void)ppgBatchCount;
+#endif
 #if HIGH_MOTION_PROCESSOR_ENABLED
-    highMotionProcessor.beginBatch(micros(), particleSensor.available());
+    highMotionProcessor.beginBatch(ppgBatchUs, ppgBatchCount);
 #endif
     while (particleSensor.available())
     {
         uint32_t green =
             particleSensor.getFIFOGreen();
+#if RAW_SERIAL_LOG_ENABLED
+        const uint32_t rawRed = particleSensor.getFIFORed();   // [RAW-LOG] LED off today -> ambient/offset
+        const uint32_t rawIr  = particleSensor.getFIFOIR();
+#endif
 
         particleSensor.nextSample();
 
         uint32_t nowMs = millis();
 
         processSample(green, nowMs);
+#if RHYTHM_TRACKER_ENABLED
+        if (fingerPresent && nowMs >= contactSettleUntilMs)
+            rhythmPushSample(static_cast<float>(green), latestAX, latestAY, latestAZ);
+        else
+            rhythmReset();
+#endif
 
 #if HIGH_MOTION_PROCESSOR_ENABLED
         const uint32_t shadowStartUs = micros();
-        highMotionProcessor.setActive(motionState == MOTION_HIGH,
+        highMotionProcessor.setActive(highMotionOutputActive(nowMs),
                                       fingerPresent && nowMs >= contactSettleUntilMs,
                                       shadowStartUs);
         highMotionProcessor.pushPpg(static_cast<float>(green));
         highMotionProcessor.recordProcessingTime(micros() - shadowStartUs);
+#endif
+#if RAW_SERIAL_LOG_ENABLED
+        {   // [RAW-LOG] one P line per PPG sample (green = unmodified 18-bit FIFO value)
+            char raw[112];
+            const int len = snprintf(raw, sizeof(raw), "P,%lu,%lu,%u,%u,%lu,%lu,%lu,%lu,%u,%u\n",
+                (unsigned long)rawPpgSeq++, (unsigned long)ppgBatchUs, ppgBatchIndex++, ppgBatchCount,
+                (unsigned long)nowMs, (unsigned long)green, (unsigned long)rawRed, (unsigned long)rawIr,
+                fingerPresent ? 1u : 0u,
+                (fingerPresent && nowMs >= contactSettleUntilMs) ? 1u : 0u);
+            if (len < (int)sizeof(raw)) rawLogWrite(raw, len);
+        }
 #endif
 
         // --------------------------------------------
@@ -2403,6 +2887,9 @@ void loop()
 #if HIGH_MOTION_PROCESSOR_ENABLED
         const uint32_t shadowImuStartUs = micros();
 #endif
+#if RAW_SERIAL_LOG_ENABLED && !HIGH_MOTION_PROCESSOR_ENABLED
+        const uint32_t imuSampleUs = micros();   // [RAW-LOG] own timestamp when the HM processor is off
+#endif
         latestAccelOK =
             imu.readAccel(
                 latestAX,
@@ -2423,8 +2910,9 @@ void loop()
             imu.readTemperatureC(latestTemp);
 
 #if HIGH_MOTION_PROCESSOR_ENABLED
-        highMotionProcessor.pushImu(shadowImuStartUs + (shadowImuEndUs - shadowImuStartUs) / 2,
-                                    latestAX, latestAY, latestAZ, latestAccelOK);
+        // [RAW-LOG] refactor (b): midpoint computed once, same value as before
+        const uint32_t imuSampleUs = shadowImuStartUs + (shadowImuEndUs - shadowImuStartUs) / 2;
+        highMotionProcessor.pushImu(imuSampleUs, latestAX, latestAY, latestAZ, latestAccelOK);
 #endif
 
         // Only update motion features from valid sensor reads.
@@ -2451,6 +2939,18 @@ void loop()
         referenceMonitor.observeMotion(motionNowMs, getReferenceMotion());
         if (motionState != MOTION_LOW)
             sessionCollector.interrupt();
+#if RAW_SERIAL_LOG_ENABLED
+        {   // [RAW-LOG] one I line per IMU sample, after updateMotionState()
+            char raw[160];
+            const int len = snprintf(raw, sizeof(raw),
+                "I,%lu,%lu,%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%u,%u,%u,%.4f\n",
+                (unsigned long)rawImuSeq++, (unsigned long)imuSampleUs,
+                latestAX, latestAY, latestAZ, latestGX, latestGY, latestGZ,
+                latestAccelOK ? 1u : 0u, latestGyroOK ? 1u : 0u,
+                (unsigned)motionState, g_latestMotionRef);
+            if (len < (int)sizeof(raw)) rawLogWrite(raw, len);
+        }
+#endif
     }
 
     // ========================================================
@@ -2458,10 +2958,27 @@ void loop()
     // ========================================================
 
     uint32_t nowMs = millis();
+#if RAW_SERIAL_LOG_ENABLED
+    {   // [RAW-LOG] status every 5 s, self-describing header every 60 s
+        static uint32_t lastRawStatusMs = 0, lastRawConfigMs = 0;
+        if (nowMs - lastRawStatusMs >= RAW_LOG_STATUS_PERIOD_MS) {
+            lastRawStatusMs = nowMs;
+            char raw[112];
+            const int len = snprintf(raw, sizeof(raw), "#RAWSTAT,ms=%lu,pSeq=%lu,iSeq=%lu,drops=%lu\n",
+                (unsigned long)nowMs, (unsigned long)rawPpgSeq,
+                (unsigned long)rawImuSeq, (unsigned long)rawDropCount);
+            if (len < (int)sizeof(raw)) rawLogWrite(raw, len);
+        }
+        if (nowMs - lastRawConfigMs >= RAW_LOG_CONFIG_PERIOD_MS) {
+            lastRawConfigMs = nowMs;
+            printRawConfig();   // so a capture started late is still self-describing
+        }
+    }
+#endif
 
 #if HIGH_MOTION_PROCESSOR_ENABLED
     const uint32_t shadowPollStartUs = micros();
-    highMotionProcessor.setActive(motionState == MOTION_HIGH,
+    highMotionProcessor.setActive(highMotionOutputActive(nowMs),
                                   fingerPresent && nowMs >= contactSettleUntilMs,
                                   shadowPollStartUs);
     highMotionProcessor.poll(shadowPollStartUs);
@@ -2585,10 +3102,31 @@ void loop()
         const bool lmsValid = isLmsHRValid();
         const bool normalValid = isReferenceHRValid();
         const bool fresh = isReferenceInputFresh(nowMs);
+        const bool highOut = highMotionOutputActive(nowMs);
         telemetry::Snapshot snapshot{};
-        snapshot.hr = lmsValid ? lmsHR_smoothed : NAN;
-#if HIGH_MOTION_PROCESSOR_ENABLED && HIGH_MOTION_OUTPUT_OVERRIDE
-        snapshot.hr = highMotionProcessor.selectHr(snapshot.hr, motionState == MOTION_HIGH, micros());
+        const float lmsDisplayHr = lmsValid ? lmsHR_smoothed : NAN;
+        const float lmsDisplayIbi = lmsValid && latestCleanedIBI > 0
+            ? medianRecentLmsIbi() : NAN;
+#if HIGH_MOTION_PROCESSOR_ENABLED
+        // HIGH-motion reference, only outside HIGH: the IBI equivalent of the
+        // displayed (smoothed) LMS HR. Not medianRecentLmsIbi(): in moderate
+        // motion that median read 380 ms while LMS HR was 110.8 bpm, and the
+        // polluted seed pushed HIGH HR toward 158 bpm (Test 15:11).
+        highMotionProcessor.noteTrustedReference(
+            std::isfinite(lmsDisplayHr) ? 60000.0f / lmsDisplayHr : NAN,
+            lmsValid && motionState != MOTION_HIGH, micros());
+#endif
+        highmotion::OutputSource hrSource = std::isfinite(lmsDisplayHr)
+            ? highmotion::OutputSource::LMS : highmotion::OutputSource::INVALID;
+        snapshot.hr = lmsDisplayHr;
+#if HIGH_MOTION_PROCESSOR_ENABLED
+        snapshot.hr = highMotionProcessor.selectHr(
+            lmsDisplayHr, highOut, micros(), &hrSource);
+#else
+        if (motionState == MOTION_HIGH) {
+            snapshot.hr = NAN;
+            hrSource = highmotion::OutputSource::INVALID;
+        }
 #endif
 #if HIGH_MOTION_PROCESSOR_ENABLED
         // Read the independent processor once per second for Serial + BLE.
@@ -2603,12 +3141,215 @@ void loop()
         snapshot.highTrackedIbiMs = highDiag.trackedIbiMs > 0.0f && isfinite(highDiag.trackedIbiMs)
             ? highDiag.trackedIbiMs : NAN;
         snapshot.highBeatAgeMs = highDiag.beatAgeMs;
+        snapshot.highConfidence = isfinite(highDiag.confidence)
+            ? highDiag.confidence : NAN;
+        snprintf(snapshot.highReason, sizeof(snapshot.highReason), "%s",
+                 highmotion::reasonName(highDiag.reason));
+        snprintf(snapshot.highLastRejection, sizeof(snapshot.highLastRejection), "%s",
+                 highmotion::reasonName(highDiag.lastRejection));
         // The NLMS cancellation ratio is last measured when Elgendi emitted
         // a beat candidate; it is not a continuously refreshed ratio.
         snapshot.highCancellationRatio = highDiag.candidateAmplitude > 0.0f &&
             isfinite(highDiag.cancellationRatio) ? highDiag.cancellationRatio : NAN;
 #endif
-        snapshot.ibi = lmsValid && latestCleanedIBI > 0 ? medianRecentLmsIbi() : NAN;
+        highmotion::OutputSource ibiSource = std::isfinite(lmsDisplayIbi)
+            ? highmotion::OutputSource::LMS : highmotion::OutputSource::INVALID;
+#if HIGH_MOTION_PROCESSOR_ENABLED
+        if (highOut) {
+            snapshot.ibi = highMotionProcessor.selectIbi(
+                NAN, true, micros(), &ibiSource);
+            if (isfinite(snapshot.ibi) && snapshot.ibi > 0.0f) {
+                snapshot.hr = 60000.0f / snapshot.ibi;
+                hrSource = ibiSource;
+            }
+        } else {
+            snapshot.ibi = highMotionProcessor.selectIbi(
+                lmsDisplayIbi, false, micros(), &ibiSource);
+        }
+#else
+        if (motionState == MOTION_HIGH) {
+            snapshot.ibi = NAN;
+            ibiSource = highmotion::OutputSource::INVALID;
+        } else {
+            snapshot.ibi = lmsDisplayIbi;
+        }
+#endif
+#if HIGH_MOTION_PROCESSOR_ENABLED && HM_FLOOR_ENABLED
+        // [HM-FLOOR] collect pre-HIGH LMS HR; freeze median at HIGH entry
+        if (!highOut) {
+            if (lmsValid && std::isfinite(lmsDisplayHr)) {
+                hmFloorBuf[hmFloorHead] = lmsDisplayHr;
+                hmFloorHead = (hmFloorHead + 1) % HM_FLOOR_WINDOW;
+                if (hmFloorCount < HM_FLOOR_WINDOW) ++hmFloorCount;
+            }
+            hmFloorFrozenHr = NAN;
+        } else if (!hmFloorWasHigh) {
+            hmFloorFrozenHr = NAN;
+            if (hmFloorCount >= HM_FLOOR_MIN_SAMPLES) {
+                float s[HM_FLOOR_WINDOW];
+                for (uint8_t i = 0; i < hmFloorCount; ++i) {          // insertion sort
+                    float v = hmFloorBuf[i]; int8_t k = (int8_t)i - 1;
+                    while (k >= 0 && s[k] > v) { s[k + 1] = s[k]; --k; }
+                    s[k + 1] = v;
+                }
+                hmFloorFrozenHr = (hmFloorCount & 1) ? s[hmFloorCount / 2]
+                    : 0.5f * (s[hmFloorCount / 2 - 1] + s[hmFloorCount / 2]);
+            }
+            hmFloorSpellStartMs = nowMs;
+            hmFloorCount = hmFloorHead = 0;   // next spell needs fresh pre-HIGH data
+        }
+        hmFloorWasHigh = highOut;
+        // [HM-FLOOR] apply only when the HIGH output exists and is below the floor
+        if (highOut && std::isfinite(snapshot.hr)) {
+            const float floorHr = highmotion::highMotionFloor(
+                hmFloorFrozenHr, (nowMs - hmFloorSpellStartMs) * 0.001f,
+                HM_FLOOR_DECAY_DELAY_S, HM_FLOOR_DECAY_BPM_PER_MIN);
+            if (std::isfinite(floorHr) && snapshot.hr < floorHr) {
+                snapshot.hr  = floorHr;
+                snapshot.ibi = 60000.0f / floorHr;
+                hrSource  = highmotion::OutputSource::HM_FLOOR;
+                ibiSource = highmotion::OutputSource::HM_FLOOR;
+            }
+        }
+#endif
+#if RHYTHM_TRACKER_ENABLED
+        // ---- light level: mean of the green samples since the last report
+        if (lightN > 0) {
+            lightNow = (float)(lightSum / lightN);
+            lightMeans[lightHead] = lightNow;
+            lightHead = (lightHead + 1) % (LIGHT_REF_SECONDS + 2);
+            if (lightCount < LIGHT_REF_SECONDS + 2) ++lightCount;
+        } else {
+            lightNow = NAN;
+        }
+        lightSum = 0.0; lightN = 0;
+
+        // ---- seed collection while NOT in high-motion output
+        if (!highOut) {
+            if (lmsValid && std::isfinite(lmsDisplayHr)) {
+                rtSeedBuf[rtSeedHead] = lmsDisplayHr;
+                rtSeedAtRest[rtSeedHead] = (motionState == MOTION_LOW);
+                rtSeedHead = (rtSeedHead + 1) % RT_SEED_WINDOW;
+                if (rtSeedCount < RT_SEED_WINDOW) ++rtSeedCount;
+                rtLastValidLmsHr = lmsDisplayHr; rtLastValidLmsMs = nowMs;
+            }
+        } else if (!rtWasHigh) {
+            // ---- entering high-motion output: freeze light reference + seed the tracker
+            float tmp[LIGHT_REF_SECONDS + 2]; uint8_t n = 0;
+            // the 20 one-second means BEFORE the newest one (the newest may already contain motion)
+            for (uint8_t k = 2; k <= LIGHT_REF_SECONDS + 1 && k <= lightCount; ++k) {
+                const int idx = ((int)lightHead - (int)k + 2 * (LIGHT_REF_SECONDS + 2)) % (LIGHT_REF_SECONDS + 2);
+                if (isfinite(lightMeans[idx])) tmp[n++] = lightMeans[idx];
+            }
+            lightRef = n >= 5 ? medianOf(tmp, n) : NAN;
+            float sb[RT_SEED_WINDOW];
+            for (uint8_t i = 0; i < rtSeedCount; ++i) sb[i] = rtSeedBuf[i];
+            if (rtSeedCount >= RT_SEED_MIN_SAMPLES)
+                rtTrackHr = medianOf(sb, rtSeedCount);
+            else if (isfinite(rtLastValidLmsHr) && nowMs - rtLastValidLmsMs <= RT_SEED_MAX_AGE_MS)
+                rtTrackHr = rtLastValidLmsHr;
+            else
+                rtTrackHr = NAN;
+            rtSeedHr = rtTrackHr;                  // floor reference for this spell
+            {
+                // Tight floor only when the pre-motion HR is a resting reading: most of the values
+                // behind it were measured in LOW motion (moving LMS readings are less reliable).
+                uint8_t atRest = 0;
+                for (uint8_t i = 0; i < rtSeedCount; ++i) atRest += rtSeedAtRest[i] ? 1 : 0;
+                const bool restingSeed = rtSeedCount >= RT_SEED_MIN_SAMPLES && atRest >= RT_SEED_MIN_SAMPLES;
+                rtFloorBpm = !isfinite(rtSeedHr) ? RT_MIN_BPM
+                           : rtSeedHr - (restingSeed ? RT_FLOOR_BELOW_SEED_BPM : RT_FLOOR_LOOSE_BPM);
+                if (rtFloorBpm < RT_MIN_BPM) rtFloorBpm = RT_MIN_BPM;
+            }
+            rhythmNewSpell();
+            rtSeedCount = rtSeedHead = 0;          // next spell needs fresh pre-high data
+            noPulseLatched = false;
+        }
+        rtWasHigh = highOut;
+
+        // ---- light check (only meaningful in high-motion output)
+        bool pulseOk = false;
+        if (highOut) {
+            lightRatio = (isfinite(lightNow) && isfinite(lightRef) && lightRef > 0.0f) ? lightNow / lightRef : NAN;
+            if (!isfinite(lightRatio) || lightRatio < LIGHT_NO_PULSE_RATIO) noPulseLatched = true;
+            else if (noPulseLatched && lightRatio < LIGHT_PULSE_OK_RATIO) noPulseLatched = true;
+            else noPulseLatched = false;
+            float fs = measuredLmsRateHz;
+            if (!(fs >= 90.0f && fs <= 110.0f)) fs = 100.0f;
+            // contact-change guard: a light jump means the band moved; the step it leaves in the
+            // 8-s window swamps the spectrum, so hold the tracker until it has left the window
+            if (isfinite(lightRatio) && isfinite(rtPrevLightRatio) &&
+                fabsf(lightRatio - rtPrevLightRatio) > RT_CONTACT_JUMP_RATIO &&
+                (!rtHoldUsed || nowMs - rtHoldStartMs >= RT_CONTACT_REARM_MS))
+            {
+                rtHoldUsed = true;
+                rtHoldStartMs = nowMs;
+                rtHoldUntilMs = nowMs + RT_CONTACT_HOLD_MS;
+            }
+            rtPrevLightRatio = lightRatio;
+            const bool contactHold = (int32_t)(rtHoldUntilMs - nowMs) > 0;
+            // tracker only moves while the pulse is OK; during NO_PULSE or a contact hold it keeps its value
+            pulseOk = !noPulseLatched &&
+                      (contactHold ? (rtCount >= RT_BUF_LEN && isfinite(rtTrackHr)) : rhythmUpdate(fs));
+        } else {
+            lightRatio = NAN;
+        }
+
+        // ---- publish: high motion = RHYTHM when pulse OK, otherwise NO_PULSE (no number shown)
+        if (highOut) {
+            if (pulseOk && isfinite(rtTrackHr)) {
+                snapshot.hr  = rtTrackHr;
+                snapshot.ibi = 60000.0f / rtTrackHr;      // display only, never to RMSSD/PDR/P1
+                hrSource  = highmotion::OutputSource::RHYTHM;
+                ibiSource = highmotion::OutputSource::RHYTHM;
+            } else {
+                snapshot.hr  = NAN;
+                snapshot.ibi = NAN;
+                hrSource  = highmotion::OutputSource::NO_PULSE;
+                ibiSource = highmotion::OutputSource::NO_PULSE;
+                lastHighPublishedHr = NAN;                // no fade from an old value after NO_PULSE
+            }
+        }
+        snapshot.lightPct   = highOut && isfinite(lightRatio) ? 100.0f * lightRatio : NAN;
+        snprintf(snapshot.pulseState, sizeof(snapshot.pulseState), "%s",
+                 !highOut ? "--" : (hrSource == highmotion::OutputSource::RHYTHM ? "OK" : "NO_PULSE"));
+        snapshot.rhythmHr   = highOut ? rtTrackHr : NAN;
+        snapshot.rhythmPeak = highOut ? rtPeakRatio : NAN;
+#endif
+        // Remember the last high-motion HR and cross-fade to LMS after the
+        // hand-back, so the display never steps between the two sources.
+        if (highOut && std::isfinite(snapshot.hr))
+            lastHighPublishedHr = snapshot.hr;
+        if (!highOut && hrSource == highmotion::OutputSource::LMS &&
+            std::isfinite(snapshot.hr) && std::isfinite(lastHighPublishedHr) &&
+            highHandoverStartMs != 0 && nowMs - highHandoverStartMs < HIGH_HANDOVER_FADE_MS)
+        {
+            const float w = (float)(nowMs - highHandoverStartMs) / HIGH_HANDOVER_FADE_MS;
+            snapshot.hr = lastHighPublishedHr + w * (snapshot.hr - lastHighPublishedHr);
+            snapshot.ibi = 60000.0f / snapshot.hr;
+        }
+        else if (!highOut && nowMs - highHandoverStartMs >= HIGH_HANDOVER_FADE_MS)
+        {
+            lastHighPublishedHr = NAN;
+        }
+        snprintf(snapshot.hrSource, sizeof(snapshot.hrSource), "%s",
+                 highmotion::outputSourceName(hrSource));
+        snprintf(snapshot.ibiSource, sizeof(snapshot.ibiSource), "%s",
+                 highmotion::outputSourceName(ibiSource));
+
+        // Report source transitions and invalidations once, rather than
+        // repeating the diagnostic on every report cycle.
+        static bool outputSourcesInitialized = false;
+        static highmotion::OutputSource lastHrSource = highmotion::OutputSource::INVALID;
+        static highmotion::OutputSource lastIbiSource = highmotion::OutputSource::INVALID;
+        if (!outputSourcesInitialized || hrSource != lastHrSource || ibiSource != lastIbiSource) {
+            Serial.printf("[OUTPUT_SOURCE] HR_SOURCE=%s | IBI_SOURCE=%s\n",
+                          highmotion::outputSourceName(hrSource),
+                          highmotion::outputSourceName(ibiSource));
+            lastHrSource = hrSource;
+            lastIbiSource = ibiSource;
+            outputSourcesInitialized = true;
+        }
         snapshot.rmssd = fresh ? currentRMSSD : NAN;
         snapshot.session = sessionCollector.complete() ? sessionCollector.median() : NAN;
         snapshot.shortReference = referenceMonitor.shortAvailable() ? referenceMonitor.shortReference() : NAN;
@@ -3198,7 +3939,11 @@ void processSample(
         // Elgendi
         // --------------------------------------------
 
+#if LMS_DETECT_LOWPASS_ENABLED
+        detectBeatOnCleanedSignal(lowPassForDetection(cleaned));
+#else
         detectBeatOnCleanedSignal(
             cleaned);
+#endif
     }
 }

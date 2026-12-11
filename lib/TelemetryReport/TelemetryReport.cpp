@@ -84,8 +84,11 @@ bool formatLine(Group group, const Snapshot &s, char *output, size_t capacity) {
             s.motion == 0 ? "LOW" : s.motion == 1 ? "MODERATE" : "HIGH",s.imuOK ? "OK" : "ERROR");
         break;
     case Group::LMS:
-        line.append("HR:"); line.value(s.hr,"bpm");
+        line.append("HR:"); line.value(s.hr,"bpm",0);   // whole-number HR on Serial + BLE
         line.append(" | IBI:"); line.value(s.ibi,"ms",0);
+        line.append(" | HR_SOURCE=%s | IBI_SOURCE=%s",
+                    s.hrSource[0] ? s.hrSource : "INVALID",
+                    s.ibiSource[0] ? s.ibiSource : "INVALID");
         line.append(" | RMSSD:"); line.value(s.rmssd,"ms");
         line.append(" | Converged:%s | RMSSDstable:%s | Fresh:%s",yn(s.converged),yn(s.stable),yn(s.fresh));
         line.append(" | Input:%s | HRage:",s.freshnessReason);
@@ -96,16 +99,25 @@ bool formatLine(Group group, const Snapshot &s, char *output, size_t capacity) {
             (unsigned long)s.rmssdRejectRange,(unsigned long)s.hrRejected,
             (unsigned long)s.shapeRejected,(unsigned long)s.lastRmssdInput,
             (unsigned long)s.lastRmssdRejected);
-        // Append the independent Elgendi diagnosis only during HIGH motion.
-        // The preceding IBI field is intentionally the original LMS IBI.
+        // [RHYTHM] Only when main.cpp fills pulseState (RHYTHM_TRACKER_ENABLED 1);
+        // with the tracker compiled out the LMS line is unchanged.
+        if (s.pulseState[0]) {
+            line.append(" | Light:"); line.value(s.lightPct, "%", 0);
+            line.append(" | Pulse:%s", s.pulseState);
+            line.append(" | RT:"); line.value(s.rhythmHr, "bpm", 1);
+            line.append(" | RTpk:"); line.value(s.rhythmPeak, "", 1);
+        }
+        // Append independent high-motion diagnostics without changing any
+        // physiological input used by RMSSD, PDR, P1, or stress processing.
         if (s.motion == 2) {
-            line.append(" | HRsrc:HIGH_ELGENDI | IBIsrc:ORIGINAL_LMS");
             line.append(" | HMraw:"); line.value(s.highRawIbiMs,"ms",0);
             line.append(" | HMcorr:"); line.value(s.highCorrectedIbiMs,"ms",0);
             line.append(" | HMtrack:"); line.value(s.highTrackedIbiMs,"ms",0);
             line.append(" | HMAge:"); line.value(s.highBeatAgeMs,"ms",0);
             line.append(" | HMCancel:"); line.value(s.highCancellationRatio,"",2);
-            line.append(" | HMvalid:%s",yn(s.highMotionValid));
+            line.append(" | HMQ:"); line.value(s.highConfidence,"",2);
+            line.append(" | HMvalid:%s | HMreason:%s | HMlastReject:%s",
+                        yn(s.highMotionValid), s.highReason, s.highLastRejection);
         }
         break;
     case Group::PDR: {
